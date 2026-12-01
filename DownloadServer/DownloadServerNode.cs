@@ -473,6 +473,13 @@ namespace cloud.charging.open.DownloadServer
             if (DownloadPort is null)
                 return;
 
+            // The socket of the download port, where systemd handed one over
+            // (socket activation): held by systemd before the download server
+            // runs and while it restarts, a port below 1024 without a
+            // capability - and the unit's, left open when the port stops.
+            if (HandedOverSocketFor(Settings.HTTPPort, "The download port") is Socket handedOver)
+                DownloadPort.ListenOn(handedOver);
+
             try
             {
                 await DownloadPort.Start();

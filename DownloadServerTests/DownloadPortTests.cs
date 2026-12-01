@@ -18,6 +18,7 @@
 #region Usings
 
 using System.Net;
+using System.Net.Sockets;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -26,6 +27,8 @@ using System.Text;
 using Newtonsoft.Json.Linq;
 
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
+using cloud.charging.open.protocols.WWCP.Node.Logging;
+using cloud.charging.open.protocols.WWCP.Node.Systemd;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
 
 #endregion
@@ -237,6 +240,80 @@ namespace cloud.charging.open.DownloadServer.Tests
                 await Task.Delay(50);
 
             Assert.That(Node.Downloads.Count, Is.EqualTo(Count), "the downloads were recorded");
+
+        }
+
+        #endregion
+
+
+        #region TheDownloadPortAcceptsOnTheSocketSystemdHandedOver()
+
+        /// <summary>
+        /// Socket activation: a download server handed a socket on its download
+        /// port by systemd serves the files on that socket rather than binding
+        /// one of its own, says so, and leaves it open when it stops - it is the
+        /// unit's, which holds the port while the download server restarts.
+        /// </summary>
+        [Test]
+        public async Task TheDownloadPortAcceptsOnTheSocketSystemdHandedOver()
+        {
+
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+
+            socket.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            socket.Listen(16);
+
+            var port = ((IPEndPoint) socket.LocalEndPoint!).Port;
+
+            File.WriteAllText(Path.Combine(directory, WWCPConfigFile.DefaultFileName),
+                              new JObject(
+                                  new JProperty("nts",  JObject.Parse("""{ "groups": { "legal": { "enabled": false } } }""")),
+                                  new JProperty("ssh",  JObject.Parse("""{ "enabled": false }""")),
+                                  new JProperty(DownloadServerSettings.SectionName, new JObject(new JProperty("httpListen", "127.0.0.1"),
+                                                                                                new JProperty("httpPort",   port)))
+                              ).ToString());
+
+            node = new DownloadServerNode(HTTPPort:          TestPorts.Free(),
+                                          AccountsPath:      Path.Combine(directory, "accounts"),
+                                          ConfigFile:        new WWCPConfigFile(Path.Combine(directory, WWCPConfigFile.DefaultFileName)),
+                                          CertificatesPath:  Path.Combine(directory, "certificates"),
+                                          LogToConsole:      false,
+                                          BridgeDebugLog:    false) {
+                       HandedOverSockets = new SystemdSockets([ new HandedOverSocket("downloads", socket) ])
+                   };
+
+            await node.Start();
+
+            var sha256    = Offered(node, "station.bin", 300 * 1024);
+
+            using var http = await Downloader(node, "cs001");
+            using var response = await http.GetAsync("firmware/station.bin", HttpCompletionOption.ResponseHeadersRead);
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+
+            var (bytes, hash) = await ReadOut(await response.Content.ReadAsStreamAsync());
+
+            var said = node.Log.Recent(200).Where(entry => entry.Tags.Contains("systemd")).ToArray();
+
+            Assert.Multiple(() => {
+
+                Assert.That(bytes,  Is.EqualTo(300 * 1024));
+                Assert.That(hash,   Is.EqualTo(sha256));
+
+                Assert.That(said, Has.Some.Matches<LogEntry>(entry => entry!.Level == LogLevel.Notice &&
+                                                                      entry.Message.StartsWith("The download port accepts on the socket systemd handed over") &&
+                                                                      entry.Message.Contains("'downloads'")));
+
+                Assert.That(said, Has.None.Matches<LogEntry>(entry => entry!.Level == LogLevel.Warning),
+                            "the socket was taken: no warning of one no listener took");
+
+            });
+
+            await node.Stop();
+            await node.DisposeAsync();
+            node = null;
+
+            Assert.That(socket.SafeHandle.IsClosed, Is.False, "the socket is the unit's");
 
         }
 

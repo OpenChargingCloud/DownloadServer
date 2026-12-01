@@ -36,6 +36,12 @@ into place once it is complete, so that nobody downloads half of it.
 Every download is recorded in `downloads.jsonl` beside the areas: who, which
 file, from which byte on, how many bytes, how large the file was, from where.
 
+Under systemd with a `.socket` unit, the download port accepts on the socket
+systemd handed over for its port (socket activation, WWCP_Node's
+`HandedOverSocketFor`) rather than binding one of its own, and leaves it open
+when it stops: the port stays bound while the download server restarts, and
+one below 1024 needs no capability.
+
 ## Configuration
 
 ```json
