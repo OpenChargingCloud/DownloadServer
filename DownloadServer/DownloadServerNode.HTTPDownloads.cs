@@ -131,13 +131,156 @@ namespace cloud.charging.open.DownloadServer
         private Task<HTTPResponse> ServeDownload(HTTPRequest Request)
         {
 
-            var from = RemoteOf(Request);
+            var from          = RemoteOf(Request);
+            var clientAddress = ClientAddressKeyOf(Request);
 
             #region Who downloads
 
             String downloader;
 
-            if (ExtAPI.TryGetHTTPUser(Request, out var user) && user is not null)
+            // An address that guessed HTTP credentials wrong too often within a
+            // minute is told to wait (429 Too Many Requests), even before its
+            // next credential is checked - whereas pure mTLS client certificate
+            // authentication (with no Authorization header) is no guess and is
+            // neither counted nor held back.
+            if (Request.Authorization is not null &&
+                SignInBrake.IsHeldBack(clientAddress))
+            {
+
+                Interlocked.Increment(ref httpDownloadsRefused);
+
+                Log.Warning($"'{from}' is told to wait on the download port: it signed in wrong {SignInBrake.MaxFailedPerMinute} times within a minute.",
+                            "downloadserver", "downloads", "http", "auth", "security");
+
+                return Task.FromResult(TooManyFailedSignIns(Request));
+
+            }
+
+            if (DownloadClientTrust is not null &&
+                Request.ClientCertificate is System.Security.Cryptography.X509Certificates.X509Certificate2 clientCertificate)
+            {
+
+                if (!DownloadClientTrust.IsStillTrusted(clientCertificate, out var trustProblem))
+                {
+
+                    Interlocked.Increment(ref httpDownloadsRefused);
+
+                    Log.Warning($"An HTTP download of {Request.Path} from {from} was refused: {trustProblem}.",
+                                "downloadserver", "downloads", "http", "tls", "auth");
+
+                    return Task.FromResult(
+                               new HTTPResponse.Builder(Request) {
+                                   HTTPStatusCode  = HTTPStatusCode.Forbidden,
+                                   ContentType     = HTTPContentType.Application.JSON_UTF8,
+                                   Content         = Encoding.UTF8.GetBytes(new JObject(new JProperty("error", $"The TLS client certificate is no longer accepted: {trustProblem}.")).ToString(Formatting.None)),
+                                   CacheControl    = "no-store",
+                                   Connection      = ConnectionType.Close
+                               }.AsImmutable
+                           );
+
+                }
+
+                // Where the client also sent an Authorization header, those
+                // credentials must still be valid and allowed to download.
+                if (Request.Authorization is not null)
+                {
+
+                    if (!ExtAPI.TryGetHTTPUser(Request, out var authUser) || authUser is null)
+                    {
+
+                        SignInBrake.CountFailed(clientAddress);
+                        Interlocked.Increment(ref httpDownloadsRefused);
+
+                        Log.Warning($"An HTTP download of {Request.Path} from {from} was refused: its HTTP credentials open no account.",
+                                    "downloadserver", "downloads", "http", "auth");
+
+                        return Task.FromResult(
+                                   new HTTPResponse.Builder(Request) {
+                                       HTTPStatusCode   = HTTPStatusCode.Unauthorized,
+                                       WWWAuthenticate  = WWWAuthenticate.Basic(DownloadRealm),
+                                       ContentType      = HTTPContentType.Application.JSON_UTF8,
+                                       Content          = Encoding.UTF8.GetBytes(new JObject(new JProperty("error", "Sign in with the account of a downloader.")).ToString(Formatting.None)),
+                                       CacheControl     = "no-store",
+                                       Connection       = ConnectionType.Close
+                                   }.AsImmutable
+                               );
+
+                    }
+
+                    if (!IsAllowed(authUser, [ Permission.Run(DownloadServerAccess.Download) ]))
+                    {
+
+                        Interlocked.Increment(ref httpDownloadsRefused);
+
+                        Log.Warning($"'{authUser.Id}' was refused an HTTP download of {Request.Path} from {from}: the account is not in the {DownloadServerAccess.Downloader.Name} role.",
+                                    "downloadserver", "downloads", "http", "auth");
+
+                        return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, $"'{authUser.Id}' may not download: the account is not in the {DownloadServerAccess.Downloader.Name} role."));
+
+                    }
+
+                    downloader = authUser.Id.ToString();
+
+                }
+
+                else
+                {
+
+                    var certIdentity = DownloadPortClientTrust.IdentityOf(clientCertificate);
+
+                    if (org.GraphDefined.Vanaheimr.Illias.User_Id.TryParse(certIdentity, out var certUserId) &&
+                        ExtAPI.TryGetUser(certUserId, out var certAccount) &&
+                        certAccount is not null)
+                    {
+
+                        if (certAccount.IsDisabled || !IsAllowed(certAccount, [ Permission.Run(DownloadServerAccess.Download) ]))
+                        {
+
+                            Interlocked.Increment(ref httpDownloadsRefused);
+
+                            Log.Warning($"'{certAccount.Id}' was refused an mTLS HTTP download of {Request.Path} from {from}: the account is disabled or not in the {DownloadServerAccess.Downloader.Name} role.",
+                                        "downloadserver", "downloads", "http", "tls", "auth");
+
+                            return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, $"'{certAccount.Id}' may not download: the account is disabled or not in the {DownloadServerAccess.Downloader.Name} role."));
+
+                        }
+
+                        downloader = certAccount.Id.ToString();
+
+                    }
+
+                    else if (DownloadClientTrust.KnownDownloadersOnly)
+                    {
+
+                        Interlocked.Increment(ref httpDownloadsRefused);
+
+                        Log.Warning($"'{certIdentity}' was refused an mTLS HTTP download of {Request.Path} from {from}: no downloader account of that name exists ('knownDownloadersOnly': true).",
+                                    "downloadserver", "downloads", "http", "tls", "auth");
+
+                        return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, $"'{certIdentity}' is no known downloader account on this server."));
+
+                    }
+
+                    else
+                        downloader = certIdentity;
+
+                }
+
+            }
+
+            else if (DownloadClientTrust?.Mode == DownloadClientCertificates.Required)
+            {
+
+                Interlocked.Increment(ref httpDownloadsRefused);
+
+                Log.Warning($"An HTTP download of {Request.Path} from {from} was refused: no TLS client certificate was presented.",
+                            "downloadserver", "downloads", "http", "tls", "auth");
+
+                return Task.FromResult(Answer(Request, HTTPStatusCode.Forbidden, "A TLS client certificate is required on this download port."));
+
+            }
+
+            else if (ExtAPI.TryGetHTTPUser(Request, out var user) && user is not null)
             {
 
                 if (!IsAllowed(user, [ Permission.Run(DownloadServerAccess.Download) ]))
@@ -165,8 +308,12 @@ namespace cloud.charging.open.DownloadServer
                 Interlocked.Increment(ref httpDownloadsRefused);
 
                 if (Request.Authorization is not null)
+                {
+                    SignInBrake.CountFailed(clientAddress);
+
                     Log.Warning($"An HTTP download of {Request.Path} from {from} was refused: its credentials open no account.",
                                 "downloadserver", "downloads", "http", "auth");
+                }
 
                 return Task.FromResult(
                            new HTTPResponse.Builder(Request) {
@@ -439,6 +586,39 @@ namespace cloud.charging.open.DownloadServer
         private String RemoteOf(HTTPRequest Request)
 
             => Unmapped(ClientOf(Request));
+
+        /// <summary>
+        /// The client IP address key for <see cref="WWCPNode.SignInBrake"/>:
+        /// behind a trusted proxy the address it vouches for, otherwise the TCP
+        /// peer's IP address (without ephemeral port, IPv4-mapped IPv6 unmapped).
+        /// </summary>
+        private String ClientAddressKeyOf(HTTPRequest Request)
+        {
+
+            if (ClientAddressOf(Request) is System.Net.IPAddress proxied)
+                return proxied.IsIPv4MappedToIPv6
+                           ? proxied.MapToIPv4().ToString()
+                           : proxied.ToString();
+
+            var raw = Request.RemoteSocket.IPAddress.ToString().Trim('[', ']');
+
+            return System.Net.IPAddress.TryParse(raw, out var peer) && peer.IsIPv4MappedToIPv6
+                       ? peer.MapToIPv4().ToString()
+                       : raw;
+
+        }
+
+        private static HTTPResponse TooManyFailedSignIns(HTTPRequest Request)
+
+            => new HTTPResponse.Builder(Request) {
+                   HTTPStatusCode  = HTTPStatusCode.TooManyRequests,
+                   ContentType     = HTTPContentType.Application.JSON_UTF8,
+                   Content         = Encoding.UTF8.GetBytes(new JObject(new JProperty("error", "Too many failed sign-in attempts from this address. Wait a minute and try again.")).ToString(Formatting.None)),
+                   CacheControl    = "no-store",
+                   Connection      = ConnectionType.Close
+               }.
+               Set("Retry-After", "60").
+               AsImmutable;
 
         /// <summary>
         /// A socket as Hermod writes it - "[0000:0000:0000:0000:0000:ffff:c000:020a]:50832" -

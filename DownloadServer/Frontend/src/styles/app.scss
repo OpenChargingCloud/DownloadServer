@@ -128,9 +128,54 @@ table.records.downloaders {
     }
 }
 
-table.records.downloaders td.record-actions {
-    white-space:  nowrap;
-    text-align:   right;
+table.records.downloaders {
+
+    tr.downloader {
+        cursor: pointer;
+
+        &:hover td {
+            background: rgba($color-accent, 0.04);
+        }
+
+        &.opened td {
+            border-bottom-color: transparent;
+        }
+    }
+
+    td.record-actions {
+        white-space:  nowrap;
+        text-align:   right;
+
+        .btn + .btn {
+            margin-left: 0.25rem;
+        }
+    }
+
+    tr.downloader-details > td {
+        background:   rgba($color-accent, 0.04);
+        white-space:  normal;
+        padding:      0.85rem 1rem;
+    }
+
+}
+
+.downloader-keys-panel {
+
+    display:         flex;
+    flex-direction:  column;
+    gap:             0.75rem;
+
+    h3 {
+        margin:     0;
+        font-size:  0.95rem;
+    }
+
+    .downloader-key-form {
+        margin-top:   0.25rem;
+        padding-top:  0.75rem;
+        border-top:   1px solid $color-border;
+    }
+
 }
 
 // The password just made, to be copied as one.

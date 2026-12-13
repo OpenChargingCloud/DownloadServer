@@ -19,6 +19,7 @@
 
 using org.GraphDefined.Vanaheimr.CLI;
 using org.GraphDefined.Vanaheimr.Illias;
+using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 
 using cloud.charging.open.protocols.WWCP.Node.Web;
 
@@ -29,7 +30,7 @@ namespace cloud.charging.open.DownloadServer.CommandLine
 
     /// <summary>
     /// The accounts files are downloaded under: listed, made, given a new
-    /// password, and taken away.
+    /// password, given SSH keys for SFTP, and taken away.
     /// </summary>
     /// <param name="CLI">The command line of the download server to ask.</param>
     public class DownloadersCommand(DownloadServerCLI CLI) : ACLICommand<DownloadServerCLI>(CLI),
@@ -46,6 +47,7 @@ namespace cloud.charging.open.DownloadServer.CommandLine
         private static readonly String[] Add       = [ "add" ];
         private static readonly String[] Password  = [ "password" ];
         private static readonly String[] Remove    = [ "remove", "delete" ];
+        private static readonly String[] SSHKeys   = [ "sshKeys", "keys" ];
 
         #endregion
 
@@ -60,16 +62,28 @@ namespace cloud.charging.open.DownloadServer.CommandLine
                            : [];
 
             if (Arguments.Length == 2)
-                return new[] { "add", "password", "remove" }.
+                return new[] { "add", "password", "remove", "sshKeys" }.
                            Where (sub => sub.StartsWith(Arguments[1], StringComparison.OrdinalIgnoreCase)).
                            Select(sub => SuggestionResponse.ParameterCompleted($"{CommandName} {sub}"));
 
             // The downloaders there are, for the one to change.
-            if (Arguments.Length == 3 && (Is(Arguments[1], Password) || Is(Arguments[1], Remove)))
+            if (Arguments.Length == 3 && (Is(Arguments[1], Password) || Is(Arguments[1], Remove) || Is(Arguments[1], SSHKeys)))
                 return cli.DownloadServer.DownloaderAccounts.
                            Select(user => user.Id.ToString()).
                            Where (name => name.StartsWith(Arguments[2], StringComparison.OrdinalIgnoreCase)).
                            Select(name => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {name}"));
+
+            if (Arguments.Length == 4 && Is(Arguments[1], SSHKeys))
+                return new[] { "add", "remove" }.
+                           Where (sub => sub.StartsWith(Arguments[3], StringComparison.OrdinalIgnoreCase)).
+                           Select(sub => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {Arguments[2]} {sub}"));
+
+            if (Arguments.Length == 5 && Is(Arguments[1], SSHKeys) && Is(Arguments[3], Remove) &&
+                User_Id.TryParse(Arguments[2], out var userId))
+                return cli.DownloadServer.ExtAPI.GetSSHKeys(userId).
+                           Select(key  => key.Fingerprint).
+                           Where (fp   => fp.StartsWith(Arguments[4], StringComparison.OrdinalIgnoreCase)).
+                           Select(fp   => SuggestionResponse.ParameterCompleted($"{CommandName} {Arguments[1]} {Arguments[2]} {Arguments[3]} {fp}"));
 
             return [];
 
@@ -116,6 +130,46 @@ namespace cloud.charging.open.DownloadServer.CommandLine
 
             }
 
+            if (Is(Arguments[1], SSHKeys))
+            {
+
+                if (Arguments.Length < 3)
+                    return [ $"{CommandName} sshKeys <name> [add <authorized_keys line> | remove <fingerprint>]" ];
+
+                var downloaderName = Arguments[2];
+
+                if (Arguments.Length == 3)
+                    return ListedSSHKeys(downloaderName);
+
+                if (Is(Arguments[3], Add) && Arguments.Length >= 5)
+                {
+
+                    if (!cli.MayDo(Permission.Edit(DownloadServerAccess.Downloaders), CommandName, out var refused))
+                        return [ refused ];
+
+                    return Said(await cli.DownloadServer.AddDownloaderSSHKey(downloaderName,
+                                                                             String.Join(' ', Arguments[4..]),
+                                                                             null,
+                                                                             cli.Caller.ToString()));
+
+                }
+
+                if (Is(Arguments[3], Remove) && Arguments.Length == 5)
+                {
+
+                    if (!cli.MayDo(Permission.Edit(DownloadServerAccess.Downloaders), CommandName, out var refused))
+                        return [ refused ];
+
+                    return Said(await cli.DownloadServer.RemoveDownloaderSSHKey(downloaderName,
+                                                                                Arguments[4],
+                                                                                cli.Caller.ToString()));
+
+                }
+
+                return [ $"{CommandName} sshKeys <name> [add <authorized_keys line> | remove <fingerprint>]" ];
+
+            }
+
             return [ Help() ];
 
         }
@@ -123,7 +177,7 @@ namespace cloud.charging.open.DownloadServer.CommandLine
         #endregion
 
 
-        #region (private) Listed()
+        #region (private) Listed() / ListedSSHKeys(Id)
 
         private String[] Listed()
         {
@@ -142,12 +196,43 @@ namespace cloud.charging.open.DownloadServer.CommandLine
                        $"{downloaders.Count} downloader(s):",
                        .. downloaders.Select(user => {
 
-                              var id = user.Id.ToString();
+                              var id       = user.Id.ToString();
+                              var keyCount = cli.DownloadServer.ExtAPI.GetSSHKeys(user.Id).Count(key => !key.IsDisabled);
+                              var keysText = keyCount > 0 ? $", {keyCount} SSH key(s)" : "";
 
                               return downloaded.TryGetValue(id, out var made)
-                                         ? $"    {id,-24} {user.Name.FirstText(),-32} {made.Downloads} download(s), the last at {made.Last.ToUniversalTime():yyyy-MM-dd HH:mm:ss}Z"
-                                         : $"    {id,-24} {user.Name.FirstText(),-32} nothing downloaded yet";
+                                         ? $"    {id,-24} {user.Name.FirstText(),-32} {made.Downloads} download(s), the last at {made.Last.ToUniversalTime():yyyy-MM-dd HH:mm:ss}Z{keysText}"
+                                         : $"    {id,-24} {user.Name.FirstText(),-32} nothing downloaded yet{keysText}";
 
+                          })
+                   ];
+
+        }
+
+        private String[] ListedSSHKeys(String Id)
+        {
+
+            if (!cli.MayDo(Permission.Read(DownloadServerAccess.Downloaders), CommandName, out var refused))
+                return [ refused ];
+
+            var found = cli.DownloadServer.DownloaderAccounts.
+                            FirstOrDefault(user => String.Equals(user.Id.ToString(), Id.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            if (found is null)
+                return [ $"There is no downloader '{Id}'." ];
+
+            var keys = cli.DownloadServer.ExtAPI.GetSSHKeys(found.Id);
+
+            if (keys.Count == 0)
+                return [ $"'{found.Id}' has no SSH key. '{CommandName} sshKeys {found.Id} add <authorized_keys line>' lets one in." ];
+
+            return [
+                       $"{keys.Count} SSH key(s) of '{found.Id}':",
+                       .. keys.Select(key => {
+                              var called = key.Label ?? (key.Key.PublicKey.Comment is { Length: > 0 } comment ? comment : null);
+                              return $"    {key.Fingerprint}  {key.Key.PublicKey.Algorithm}  {key.Created.ToUniversalTime():yyyy-MM-dd HH:mm}Z" +
+                                     (key.IsDisabled ? "  [off]" : "") +
+                                     (called is not null ? $"  {called}" : "");
                           })
                    ];
 
@@ -178,8 +263,8 @@ namespace cloud.charging.open.DownloadServer.CommandLine
 
         public override String Help()
 
-            => $"{CommandName} [add <name> [<what it is called>] | password <name> | remove <name>] - the accounts files are downloaded under: " +
-                "listed, made, given a new password, taken away";
+            => $"{CommandName} [add <name> [<what it is called>] | password <name> | sshKeys <name> [add <key> | remove <fingerprint>] | remove <name>] - " +
+                "the accounts files are downloaded under: listed, made, given a new password or SSH keys, taken away";
 
         #endregion
 

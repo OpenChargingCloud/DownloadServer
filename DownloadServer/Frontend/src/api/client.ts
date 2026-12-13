@@ -47,8 +47,8 @@ export interface Configuration extends NodeConfiguration {
     downloadServer:  Record<string, unknown>;
 }
 
-/** What a certificate in the node's own store is for: the four kinds of TLS. */
-export type CertificateKind = 'tlsRoot' | 'clientRoot' | 'tlsServer' | 'tlsIdentity';
+/** What a certificate in the node's own store is for. */
+export type CertificateKind = 'tlsRoot' | 'clientRoot' | 'tlsServer' | 'tlsIdentity' | 'tlsServerIdentity' | 'tlsIntermediate';
 
 /** One certificate in the node's own store. */
 export type Certificate = NodeCertificate<CertificateKind>;
@@ -160,19 +160,31 @@ export interface DownloadPortCertificate {
     problem:      string | null;
 }
 
+/** How TLS client certificates (mTLS) are checked on the download port. */
+export interface DownloadPortClientCertificates {
+    mode:                  'optional' | 'required';
+    ca:                    'store' | 'file';
+    caFile:                string | null;
+    anchors:               number;
+    intermediates:         number;
+    knownDownloadersOnly:  boolean;
+    problem:               string | null;
+}
+
 /** The port HTTP downloads are served on. */
 export interface DownloadPort {
-    listening:    boolean;
+    listening:           boolean;
     /** The root charging stations are told to download below: "publicURL", or a guess. */
-    url:          string;
+    url:                 string;
     /** What "downloadServer.publicURL" says, or null where the URL is guessed. */
-    publicURL:    string | null;
+    publicURL:           string | null;
     /** Where the port listens: "http://any:8365/". */
-    listen:       string;
-    tls:          boolean;
-    certificate:  DownloadPortCertificate | null;
-    anonymous:    boolean;
-    refused:      number;
+    listen:              string;
+    tls:                 boolean;
+    certificate:         DownloadPortCertificate | null;
+    clientCertificates:  DownloadPortClientCertificates | null;
+    anonymous:           boolean;
+    refused:             number;
 }
 
 /** How the download server stands: GET /downloadServer. */
@@ -198,6 +210,17 @@ export interface DownloadServerStatus {
     latest:           Download | null;
 }
 
+/** One SSH public key of a downloader, for signing in over SFTP. */
+export interface DownloaderSSHKey {
+    fingerprint:  string;
+    algorithm:    string;
+    comment:      string;
+    label:        string | null;
+    created:      string;
+    createdBy:    string | null;
+    isDisabled:   boolean;
+}
+
 /** An account in the downloader role. */
 export interface Downloader {
     id:            string;
@@ -205,6 +228,7 @@ export interface Downloader {
     disabled:      boolean;
     downloads:     number;
     lastDownload:  string | null;
+    sshKeys:       DownloaderSSHKey[];
 }
 
 /** What a change of the downloaders answers: what it said, the password where one was made - once - and the downloaders as they are now. */
@@ -398,9 +422,22 @@ export const api = {
         downloads:         (Filter: DownloadFilter)               => request<Downloads>             ('GET',  '/downloadServer/downloads' + queryOf(Filter)),
 
         downloaders:       ()                                     => request<Downloader[]>          ('GET',  '/downloadServer/downloaders'),
-        addDownloader:     (Id: string, Name?: string)            => request<DownloadersChanged>    ('POST', '/downloadServer/downloaders', Name !== undefined && Name.length > 0 ? { id: Id, name: Name } : { id: Id }),
+        addDownloader:     (Id: string, Name?: string, SSHKey?: string, SSHKeyLabel?: string) =>
+                               request<DownloadersChanged>('POST', '/downloadServer/downloaders', {
+                                   id: Id,
+                                   ...(Name        !== undefined && Name.length        > 0 ? { name:        Name        } : {}),
+                                   ...(SSHKey      !== undefined && SSHKey.length      > 0 ? { sshKey:      SSHKey      } : {}),
+                                   ...(SSHKeyLabel !== undefined && SSHKeyLabel.length > 0 ? { sshKeyLabel: SSHKeyLabel } : {})
+                               }),
         newPassword:       (Id: string)                           => request<DownloadersChanged>    ('POST', '/downloadServer/downloaders/password', { id: Id }),
-        removeDownloader:  (Id: string)                           => request<DownloadersChanged>    ('POST', '/downloadServer/downloaders/remove', { id: Id })
+        removeDownloader:  (Id: string)                           => request<DownloadersChanged>    ('POST', '/downloadServer/downloaders/remove', { id: Id }),
+        addSSHKey:         (Id: string, Key: string, Label?: string) =>
+                               request<DownloadersChanged>('POST', '/downloadServer/downloaders/sshKeys',
+                                   Label !== undefined && Label.length > 0 ? { id: Id, key: Key, label: Label } : { id: Id, key: Key }),
+        switchSSHKey:      (Id: string, Fingerprint: string, Disabled: boolean) =>
+                               request<DownloadersChanged>('POST', '/downloadServer/downloaders/sshKeys/switch', { id: Id, fingerprint: Fingerprint, disabled: Disabled }),
+        removeSSHKey:      (Id: string, Fingerprint: string)      =>
+                               request<DownloadersChanged>('POST', '/downloadServer/downloaders/sshKeys/remove', { id: Id, fingerprint: Fingerprint })
 
     }
 

@@ -47,10 +47,13 @@ namespace cloud.charging.open.DownloadServer
     ///   <item>PUT  /api/v1/downloadServer/files/{area}/{name}?offset=N    - one part of it, at byte N - 0 begins anew -, and with &amp;final=true the last: what the web interface sends of a file larger than one request may be; 409 with "received" where N is not where the parts before ended.</item>
     ///   <item>POST /api/v1/downloadServer/files/{area}/{name}/remove      - the file offered no more.</item>
     ///   <item>GET  /api/v1/downloadServer/downloads                       - what was downloaded, filtered by ?downloader=, ?area=, ?file=, ?since=, ?until=, ordered by ?order=newest|oldest, paged by ?skip= and ?take=.</item>
-    ///   <item>GET  /api/v1/downloadServer/downloaders                     - the accounts in the downloader role.</item>
-    ///   <item>POST /api/v1/downloadServer/downloaders                     - { "id", "name"? }: a downloader more, answered with its password, once.</item>
-    ///   <item>POST /api/v1/downloadServer/downloaders/password            - { "id" }: a new password for a downloader, answered once.</item>
-    ///   <item>POST /api/v1/downloadServer/downloaders/remove              - { "id" }: a downloader no longer let download.</item>
+     ///   <item>GET  /api/v1/downloadServer/downloaders                     - the accounts in the downloader role, with their SSH keys.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders                     - { "id", "name"?, "sshKey"?, "sshKeyLabel"? }: a downloader more, answered with its password, once.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders/password            - { "id" }: a new password for a downloader, answered once.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders/remove              - { "id" }: a downloader no longer let download.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders/sshKeys             - { "id", "key", "label"? }: an SSH public key let in for a downloader.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders/sshKeys/switch      - { "id", "fingerprint", "disabled" }: an SSH key of a downloader switched off or on.</item>
+     ///   <item>POST /api/v1/downloadServer/downloaders/sshKeys/remove      - { "id", "fingerprint" }: an SSH key of a downloader taken away.</item>
     /// </list>
     /// A file published through this API in one request is as large as the
     /// web interface's HTTP server takes a request; a larger one is sent in
@@ -66,6 +69,15 @@ namespace cloud.charging.open.DownloadServer
         /// The download server this API speaks for.
         /// </summary>
         public DownloadServerNode  DownloadServer  { get; }
+
+        /// <summary>
+        /// The accounts of a download server include every charging station and
+        /// local controller that downloads from it ("downloader"), and the
+        /// build pipelines that publish to it ("publisher"): neither is to read
+        /// the log, the event stream or the log files over SFTP.
+        /// </summary>
+        protected override Permission? ToReadTheLog
+            => Permission.Read(NodeResources.Log);
 
         #endregion
 
@@ -106,6 +118,9 @@ namespace cloud.charging.open.DownloadServer
             AddHandler(root + "/downloaders",                   PostDownloader,        HTTPMethod.POST);
             AddHandler(root + "/downloaders/password",          PostPassword,          HTTPMethod.POST);
             AddHandler(root + "/downloaders/remove",            PostRemoveDownloader,  HTTPMethod.POST);
+            AddHandler(root + "/downloaders/sshKeys",           PostDownloaderSSHKey,  HTTPMethod.POST);
+            AddHandler(root + "/downloaders/sshKeys/switch",    PostSwitchSSHKey,      HTTPMethod.POST);
+            AddHandler(root + "/downloaders/sshKeys/remove",    PostRemoveSSHKey,      HTTPMethod.POST);
 
             // Every browser on the Files and the Downloads page hears of a
             // download, and of a file published or taken away, at once.
@@ -245,7 +260,8 @@ namespace cloud.charging.open.DownloadServer
         #region (private) PutFile(Request)
 
         /// <summary>
-        /// The body of the request offered as the file named in its path.
+        /// The body of the request offered as the file named in its path -
+        /// streamed directly to disk without holding it in memory.
         /// </summary>
         private async Task<HTTPResponse> PutFile(HTTPRequest Request)
         {
@@ -253,9 +269,18 @@ namespace cloud.charging.open.DownloadServer
             if (!TryAuthorize(Request, Permission.Edit(DownloadServerAccess.Files), true, out var user, out var refused))
                 return refused;
 
-            var (area, name) = AreaAndName(Request);
+            var (area, name)  = AreaAndName(Request);
+            var declaredSize  = Request.ContentLength is UInt64 contentLength && contentLength <= (UInt64) Int64.MaxValue
+                                    ? (Int64?) contentLength
+                                    : Request.ContentLength.HasValue
+                                          ? Int64.MaxValue
+                                          : null;
 
-            using var body = new MemoryStream(Request.HTTPBody ?? [], writable: false);
+            using var fallback = Request.HTTPBodyStream is null && Request.HTTPBody is { Length: > 0 } buffered
+                                     ? new MemoryStream(buffered, writable: false)
+                                     : null;
+
+            var body = Request.HTTPBodyStream ?? (Stream?) fallback ?? Stream.Null;
 
             #region One part of a file published in parts: ?offset=<byte>[&final=true]
 
@@ -267,18 +292,31 @@ namespace cloud.charging.open.DownloadServer
 
                 var final = String.Equals(Request.QueryString.GetString("final"), "true", StringComparison.OrdinalIgnoreCase);
 
-                var (published, received, notTaken, atAnotherOffset) = await DownloadServer.PublishPartAsync(area, name, offset, body, final, user.Id.ToString());
+                var (published, received, notTaken, atAnotherOffset) = await DownloadServer.PublishPartAsync(area,
+                                                                                                             name,
+                                                                                                             offset,
+                                                                                                             body,
+                                                                                                             final,
+                                                                                                             user.Id.ToString(),
+                                                                                                             Request.CancellationToken,
+                                                                                                             declaredSize);
 
                 if (atAnotherOffset)
+                {
+                    await DrainForCleanResponseAsync(Request, body);
                     return JSONResponse(Request, HTTPStatusCode.Conflict, new JObject(
                                new JProperty("error",     notTaken),
                                new JProperty("received",  received)
                            ));
+                }
 
                 if (notTaken is not null)
+                {
+                    await DrainForCleanResponseAsync(Request, body);
                     return ErrorJSON(Request,
                                      DownloadServer.HasArea(area) ? HTTPStatusCode.BadRequest : HTTPStatusCode.NotFound,
                                      notTaken);
+                }
 
                 return JSONResponse(Request, HTTPStatusCode.OK, published is not null
                                                                     ? new JObject(
@@ -294,17 +332,63 @@ namespace cloud.charging.open.DownloadServer
 
             #endregion
 
-            var (file, problem) = await DownloadServer.PublishAsync(area, name, body, user.Id.ToString());
+            var (file, problem) = await DownloadServer.PublishAsync(area,
+                                                                    name,
+                                                                    body,
+                                                                    user.Id.ToString(),
+                                                                    Request.CancellationToken,
+                                                                    declaredSize);
 
             if (file is null)
+            {
+                await DrainForCleanResponseAsync(Request, body);
                 return ErrorJSON(Request,
                                  DownloadServer.HasArea(area) ? HTTPStatusCode.BadRequest : HTTPStatusCode.NotFound,
                                  problem ?? "Nothing was published.");
+            }
 
             return JSONResponse(Request, HTTPStatusCode.OK, new JObject(
                        new JProperty("said",  $"'{file.Path}' is offered: {DownloadServerNode.SizeOf(file.Size)}."),
                        new JProperty("file",  file.ToJSON())
                    ));
+
+        }
+
+        /// <summary>
+        /// Drain a bounded upload body (up to two web parts, 8 MiB) before
+        /// answering with 400/404/409, so that a client still sending a 4 MiB
+        /// part receives the JSON error response (such as 409's "received"
+        /// offset) over keep-alive instead of a TCP connection reset.
+        /// </summary>
+        private async Task DrainForCleanResponseAsync(HTTPRequest Request,
+                                                      Stream      Body)
+        {
+
+            var limit = Math.Max(DownloadServer.WebPartSize * 2, 8L * 1024 * 1024);
+
+            if (Body == Stream.Null ||
+                (Request.ContentLength is UInt64 length && length > (UInt64) limit))
+                return;
+
+            var buffer  = System.Buffers.ArrayPool<Byte>.Shared.Rent(64 * 1024);
+            Int64 read  = 0;
+
+            try
+            {
+                while (read <= limit)
+                {
+                    var n = await Body.ReadAsync(buffer.AsMemory(0, buffer.Length), Request.CancellationToken);
+                    if (n == 0)
+                        break;
+                    read += n;
+                }
+            }
+            catch (Exception)
+            { }
+            finally
+            {
+                System.Buffers.ArrayPool<Byte>.Shared.Return(buffer);
+            }
 
         }
 
@@ -418,11 +502,13 @@ namespace cloud.charging.open.DownloadServer
             if (!TryParseJSONObject(Request, out var json, out var badRequest))
                 return badRequest;
 
-            if (!TryText(json, "id",   true,  out var id,   out var problem) ||
-                !TryText(json, "name", false, out var name, out problem))
+            if (!TryText(json, "id",          true,  out var id,          out var problem) ||
+                !TryText(json, "name",        false, out var name,        out problem)     ||
+                !TryText(json, "sshKey",      false, out var sshKey,      out problem)     ||
+                !TryText(json, "sshKeyLabel", false, out var sshKeyLabel, out problem))
                 return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
 
-            return Answer(Request, await DownloadServer.AddDownloader(id!, name, user.Id.ToString()));
+            return Answer(Request, await DownloadServer.AddDownloader(id!, name, user.Id.ToString(), sshKey, sshKeyLabel));
 
         }
 
@@ -448,7 +534,7 @@ namespace cloud.charging.open.DownloadServer
 
         #endregion
 
-        #region (private) PostRemoveDownloader(Request)
+        #region (private) PostRemoveDownloader(Request) / PostDownloaderSSHKey(Request) / PostSwitchSSHKey(Request) / PostRemoveSSHKey(Request)
 
         private async Task<HTTPResponse> PostRemoveDownloader(HTTPRequest Request)
         {
@@ -463,6 +549,61 @@ namespace cloud.charging.open.DownloadServer
                 return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
 
             return Answer(Request, await DownloadServer.RemoveDownloader(id!, user.Id.ToString()));
+
+        }
+
+        private async Task<HTTPResponse> PostDownloaderSSHKey(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DownloadServerAccess.Downloaders), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (!TryText(json, "id",    true,  out var id,    out var problem) ||
+                !TryText(json, "key",   true,  out var key,   out problem)     ||
+                !TryText(json, "label", false, out var label, out problem))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
+
+            return Answer(Request, await DownloadServer.AddDownloaderSSHKey(id!, key!, label, user.Id.ToString()));
+
+        }
+
+        private async Task<HTTPResponse> PostSwitchSSHKey(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DownloadServerAccess.Downloaders), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (!TryText(json, "id",          true, out var id,          out var problem) ||
+                !TryText(json, "fingerprint", true, out var fingerprint, out problem))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
+
+            if (json["disabled"] is not JToken disabledToken || disabledToken.Type != JTokenType.Boolean)
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, "\"disabled\" must be true or false.");
+
+            return Answer(Request, await DownloadServer.SwitchDownloaderSSHKey(id!, fingerprint!, disabledToken.Value<Boolean>(), user.Id.ToString()));
+
+        }
+
+        private async Task<HTTPResponse> PostRemoveSSHKey(HTTPRequest Request)
+        {
+
+            if (!TryAuthorize(Request, Permission.Edit(DownloadServerAccess.Downloaders), true, out var user, out var refused))
+                return refused;
+
+            if (!TryParseJSONObject(Request, out var json, out var badRequest))
+                return badRequest;
+
+            if (!TryText(json, "id",          true, out var id,          out var problem) ||
+                !TryText(json, "fingerprint", true, out var fingerprint, out problem))
+                return ErrorJSON(Request, HTTPStatusCode.BadRequest, problem);
+
+            return Answer(Request, await DownloadServer.RemoveDownloaderSSHKey(id!, fingerprint!, user.Id.ToString()));
 
         }
 

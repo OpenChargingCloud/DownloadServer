@@ -92,6 +92,21 @@ namespace cloud.charging.open.DownloadServer
                                                         "publishes files - a build pipeline: puts them in their areas and takes them away, over SFTP or the web interface");
 
         /// <summary>
+        /// A charging station management system that drives firmware updates
+        /// through this download server: may read the files offered (firmware
+        /// images, signing certificate chains and signatures), read the record
+        /// of downloads, and manage the accounts and SSH keys charging stations
+        /// download under - without touching the files themselves or the rest
+        /// of the node.
+        /// </summary>
+        public static readonly Role  CSMS        = new ("csms",
+                                                        [ Permission.Read(Files),
+                                                          Permission.Read(Downloads),
+                                                          Permission.Read(Downloaders),
+                                                          Permission.Edit(Downloaders) ],
+                                                        "drives firmware updates - a CSMS: reads offered files and downloads, and manages downloader accounts and SSH keys");
+
+        /// <summary>
         /// Whoever looks after the download server: may look at everything,
         /// publish and take away files, and ask whether the network works - but
         /// may not make or change downloaders.
@@ -106,7 +121,7 @@ namespace cloud.charging.open.DownloadServer
         /// <summary>
         /// All of them, in the order a sentence naming them reads best.
         /// </summary>
-        public static readonly IReadOnlyList<Role>  Roles = [ Operator, Publisher, Downloader ];
+        public static readonly IReadOnlyList<Role>  Roles = [ Operator, CSMS, Publisher, Downloader ];
 
         #endregion
 

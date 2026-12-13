@@ -98,9 +98,10 @@ namespace cloud.charging.open.DownloadServer
         public const            Int64                  DefaultMaxFileSize       = 1024L * 1024 * 1024;
 
         /// <summary>
-        /// The largest file that can be published at all.
+        /// The largest file that can be published at all: 1 TiB - 64-bit on the
+        /// disk and on the wire, and still an exact integer in JavaScript.
         /// </summary>
-        public const            Int64                  LargestMaxFileSize       = Int32.MaxValue;
+        public const            Int64                  LargestMaxFileSize       = 1024L * 1024 * 1024 * 1024;
 
         /// <summary>
         /// The listener of the node's certificate store a TLS server identity
@@ -141,13 +142,14 @@ namespace cloud.charging.open.DownloadServer
         public IPPort                 HTTPPort        { get; init; } = DefaultHTTPDownloadPort;
 
         /// <summary>
-        /// Whether the download port speaks TLS, and with which certificate -
+        /// Whether the download port speaks TLS, with which server certificate -
         /// its own, and not the web interface's: out of the node's certificate
         /// store the TLS server identity for the listener "download", or one
         /// told no listener; or a pair of PEM files somebody else keeps up to
-        /// date. Null for plain HTTP.
+        /// date - and whether client certificates (mutual TLS) are asked for.
+        /// Null for plain HTTP.
         /// </summary>
-        public WebTLSConfiguration?   TLS             { get; init; }
+        public DownloadTLSConfiguration?  TLS             { get; init; }
 
         /// <summary>
         /// The root of the download port as charging stations reach it - a name
@@ -364,13 +366,7 @@ namespace cloud.charging.open.DownloadServer
                     return false;
                 }
 
-                if (tlsJSON.ContainsKey("redirectPort"))
-                {
-                    Error = $"'{path}' says 'redirectPort': the download port redirects nowhere - a charging station is told its URL, and HTTPS in it where the port speaks TLS.";
-                    return false;
-                }
-
-                if (!WebTLSConfiguration.TryParse(tlsJSON, path, out var tls, out var tlsError))
+                if (!DownloadTLSConfiguration.TryParse(tlsJSON, path, out var tls, out var tlsError))
                 {
                     Error = tlsError;
                     return false;

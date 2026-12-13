@@ -24,6 +24,7 @@ using Newtonsoft.Json.Linq;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.SSH;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node;
@@ -97,11 +98,16 @@ namespace cloud.charging.open.DownloadServer
                                                                        );
 
         /// <summary>
-        /// The kinds of certificate the node's store keeps: the four of TLS -
-        /// the identity its web interface and its download port may show, and
-        /// the roots of the name and time servers it asks itself.
+        /// The kinds of certificate the node's store keeps: TLS roots, client
+        /// roots and issuing CAs (for mutual TLS on the download port), server
+        /// certificates, client identities, and the server identities its web
+        /// interface and its download port show.
         /// </summary>
-        public static readonly      IReadOnlyList<CertificateKind>  CertificateKinds  = [ .. CertificateKindExtensions.TLS ];
+        public static readonly      IReadOnlyList<CertificateKind>  CertificateKinds  = [
+                                                                                            .. CertificateKindExtensions.TLS,
+                                                                                            CertificateKind.TLSServerIdentity,
+                                                                                            CertificateKind.TLSIntermediate
+                                                                                        ];
 
         /// <summary>
         /// The port HTTP downloads are served on, as a start that cannot have it says.
@@ -163,6 +169,12 @@ namespace cloud.charging.open.DownloadServer
         /// says "tls" - or null for plain HTTP.
         /// </summary>
         public DownloadPortCertificate?   DownloadCertificate  { get; }
+
+        /// <summary>
+        /// How TLS client certificates presented on the download port (mTLS) are
+        /// verified, or null when client certificates are not asked for.
+        /// </summary>
+        public DownloadPortClientTrust?   DownloadClientTrust  { get; }
 
         /// <summary>
         /// Whether the download port speaks TLS.
@@ -301,14 +313,30 @@ namespace cloud.charging.open.DownloadServer
                 // either may speak TLS without the other. A charging station
                 // believes what it installs only as far as it believes where it
                 // came from.
-                if (Settings.TLS is WebTLSConfiguration tls)
+                if (Settings.TLS is DownloadTLSConfiguration tls)
+                {
+
                     this.DownloadCertificate  = new DownloadPortCertificate(
                                                     (tls.Certificate ?? WebCertificateSource.Store).Beside(this.ConfigFile.Path),
                                                     ListenerCertificates.For(DownloadServerSettings.DownloadListener, "the download port"),
                                                     this.Log
                                                 );
 
+                    if (tls.EffectiveClientCertificates != DownloadClientCertificates.None)
+                        this.DownloadClientTrust  = new DownloadPortClientTrust(
+                                                        tls.EffectiveClientCertificates,
+                                                        tls.EffectiveClientCA.Beside(this.ConfigFile.Path),
+                                                        tls.RequiresDownloaderAccount,
+                                                        this.Certificates,
+                                                        this.TimeProvider,
+                                                        this.Log,
+                                                        () => Interlocked.Increment(ref httpDownloadsRefused)
+                                                    );
+
+                }
+
                 var certificate               = this.DownloadCertificate;
+                var clientTrust               = this.DownloadClientTrust;
 
                 // An HTTP server of its own, on a port of its own. A file is
                 // sent as a stream read from the disk as the client takes it -
@@ -316,12 +344,16 @@ namespace cloud.charging.open.DownloadServer
                 // time for the whole of a response, so a slow charging station
                 // takes as long as it needs.
                 this.DownloadPort             = new HTTPServer(
-                                                    IPAddress:                  Settings.HTTPListen,
-                                                    TCPPort:                    Settings.HTTPPort,
-                                                    HTTPServerName:             $"OpenChargingCloud {Kind.Product} v{this.Version}",
-                                                    ServerCertificateSelector:  certificate is not null
-                                                                                    ? (server, client) => certificate.ChainFor(server, client).Certificate
-                                                                                    : null
+                                                    IPAddress:                   Settings.HTTPListen,
+                                                    TCPPort:                     Settings.HTTPPort,
+                                                    HTTPServerName:              $"OpenChargingCloud {Kind.Product} v{this.Version}",
+                                                    ServerCertificateSelector:   certificate is not null
+                                                                                     ? (server, client) => certificate.ChainFor(server, client).Certificate
+                                                                                     : null,
+                                                    ClientCertificateValidator:  clientTrust is not null
+                                                                                     ? clientTrust.ValidateHandshake
+                                                                                     : null,
+                                                    ClientCertificateRequired:   clientTrust?.Mode == DownloadClientCertificates.Required
                                                 );
 
                 if (certificate is not null)
@@ -431,6 +463,7 @@ namespace cloud.charging.open.DownloadServer
 
             else if (Changed.Change == SftpAreaChange.Removed)
             {
+                ForgetCachedHash(PathOf(Changed.Area.Path, Changed.Name));
                 Log.Notice($"'{by}' took '/{Changed.Area.Path}/{Changed.Name}' away over SFTP from {Changed.From}.", "downloadserver", "files", "sftp");
                 RaiseRemoved(Changed.Area.Path, Changed.Name, by);
             }
@@ -461,6 +494,40 @@ namespace cloud.charging.open.DownloadServer
 
         #endregion
 
+
+        #region (protected override) ServeShellAsync(Context, CancellationToken)
+
+        /// <summary>
+        /// A charging station or local controller - an account that may download
+        /// files and nothing else - signs in over SSH to fetch files over SFTP,
+        /// and has no command line.
+        /// </summary>
+        protected override async ValueTask<Int32> ServeShellAsync(SshShellContext    Context,
+                                                                  CancellationToken  CancellationToken)
+        {
+
+            if (ExtAPI.TryGetUser(Context.Session.Username, out var account) &&
+                account is not null &&
+                PermissionsOf(account) is var permissions &&
+                permissions.Count > 0 &&
+                permissions.All(permission => permission.Resource == DownloadServerAccess.Download))
+            {
+
+                Log.Notice($"'{account.Id}' was refused the command line over SSH: the account may download files only, over SFTP.",
+                           "downloadserver", "ssh", "cli", "security");
+
+                await Context.WriteAsync($"'{account.Id}' is a downloader: files are fetched over SFTP, and there is no command line for it.\r\n",
+                                         CancellationToken);
+
+                return 1;
+
+            }
+
+            return await base.ServeShellAsync(Context, CancellationToken);
+
+        }
+
+        #endregion
 
         #region (protected override) OnListening()
 
@@ -513,7 +580,14 @@ namespace cloud.charging.open.DownloadServer
                 Log.Info($"Charging stations are told to download from {DownloadURL}, a guess from the name of this machine: where they know it by another name, say it in \"{DownloadServerSettings.SectionName}.publicURL\" (or --download-url).",
                          "downloadserver", "http");
 
-            if (DownloadPort is not null && Settings.AnonymousHTTP)
+            if (DownloadPort is not null && DownloadClientTrust is not null && DownloadClientTrust.ActiveAnchorCount == 0)
+                Log.Warning($"TLS client certificates are {DownloadClientTrust.Mode.AsText()} on the download port, but {DownloadClientTrust.Source} holds no active client CA right now: " +
+                            (DownloadClientTrust.Mode == DownloadClientCertificates.Required
+                                 ? "every connection to the download port is refused until a client root ('clientRoot') or clientCA file is in place."
+                                 : "any client presenting a certificate will be refused until a client root ('clientRoot') or clientCA file is in place."),
+                            "downloadserver", "http", "tls", "security");
+
+            if (DownloadPort is not null && Settings.AnonymousHTTP && DownloadClientTrust?.Mode != DownloadClientCertificates.Required)
                 Log.Warning($"HTTP downloads are served without credentials as well (\"anonymousHTTP\": true): whoever reaches the port fetches every file offered.",
                             "downloadserver", "http", "security");
 
@@ -536,6 +610,8 @@ namespace cloud.charging.open.DownloadServer
             if (DownloadPort is not null)
                 await DownloadPort.Stop();
 
+            DownloadClientTrust?.Dispose();
+
             await base.OnStopping();
 
         }
@@ -548,11 +624,11 @@ namespace cloud.charging.open.DownloadServer
         /// <summary>
         /// How large the parts are the web interface sends a file in, where it
         /// is larger: 4 MiB, and no more than half of what the web interface's
-        /// HTTP server takes as the body of one request.
+        /// JSON API takes as the streamed body of one request.
         /// </summary>
         public Int64 WebPartSize
 
-            => Math.Max(64 * 1024, Math.Min(4L * 1024 * 1024, (Int64) Math.Min(HTTPServer.MaxHTTPBodySize / 2, (UInt64) Int64.MaxValue)));
+            => Math.Max(64 * 1024, Math.Min(4L * 1024 * 1024, (Int64) Math.Min((API?.MaxHTTPBodySize ?? HTTPServer.MaxHTTPBodySize) / 2, (UInt64) Int64.MaxValue)));
 
         #endregion
 
@@ -615,7 +691,12 @@ namespace cloud.charging.open.DownloadServer
 
             if (DownloadPort is not null)
                 listeners.Add($"by HTTP GET on {DownloadURL}<area>/<file name>" +
-                              (DownloadURL.ToString() != DownloadListenURL ? $" (listening on {DownloadListenURL})" : ""));
+                              (DownloadURL.ToString() != DownloadListenURL ? $" (listening on {DownloadListenURL})" : "") +
+                              (DownloadClientTrust?.Mode switch {
+                                   DownloadClientCertificates.Required => " [mTLS]",
+                                   DownloadClientCertificates.Optional => " [TLS, client certificates optional]",
+                                   _                                   => ""
+                               }));
 
             if (SftpFileAreas.Count > 0)
                 listeners.Add(SFTPEnabled
@@ -650,14 +731,15 @@ namespace cloud.charging.open.DownloadServer
                                                             )))),
                        new JProperty("http",                DownloadPort is not null
                                                                 ? new JObject(
-                                                                      new JProperty("listening",    DownloadPort.IsRunning),
-                                                                      new JProperty("url",          DownloadURL.ToString()),
-                                                                      new JProperty("publicURL",    Settings.PublicURL?.ToString()),
-                                                                      new JProperty("listen",       DownloadListenURL),
-                                                                      new JProperty("tls",          DownloadsOverHTTPS),
-                                                                      new JProperty("certificate",  DownloadCertificate?.ToJSON()),
-                                                                      new JProperty("anonymous",  Settings.AnonymousHTTP),
-                                                                      new JProperty("refused",    HTTPDownloadsRefused)
+                                                                      new JProperty("listening",           DownloadPort.IsRunning),
+                                                                      new JProperty("url",                 DownloadURL.ToString()),
+                                                                      new JProperty("publicURL",           Settings.PublicURL?.ToString()),
+                                                                      new JProperty("listen",              DownloadListenURL),
+                                                                      new JProperty("tls",                 DownloadsOverHTTPS),
+                                                                      new JProperty("certificate",         DownloadCertificate?.ToJSON()),
+                                                                      new JProperty("clientCertificates",  DownloadClientTrust?.ToJSON()),
+                                                                      new JProperty("anonymous",           Settings.AnonymousHTTP),
+                                                                      new JProperty("refused",             HTTPDownloadsRefused)
                                                                   )
                                                                 : null),
                        new JProperty("sftp",                SftpFileAreas.Count > 0

@@ -520,6 +520,81 @@ namespace cloud.charging.open.DownloadServer.Tests
 
         #endregion
 
+        #region ACsmsReadsFirmwareSigningArtifactsAndManagesDownloaders_WithoutTouchingFilesOrLogs()
+
+        /// <summary>
+        /// OCPP SignedUpdateFirmware 3-file workflow: a publisher uploads the
+        /// firmware image, the firmware signing certificate chain (including CA
+        /// certificates) and the firmware signature; an account in the "csms"
+        /// role reads the signing certificate chain and signature via /content
+        /// (without polluting downloads.jsonl), provisions a downloader account,
+        /// and reads the download record once the charging station fetches the
+        /// firmware image - while being forbidden to modify files or read logs.
+        /// </summary>
+        [Test]
+        public async Task ACsmsReadsFirmwareSigningArtifactsAndManagesDownloaders_WithoutTouchingFilesOrLogs()
+        {
+
+            var publisherPassword = "Pub-"  + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+            var csmsPassword      = "Csms-" + Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+
+            await AccountIn(User_Id.Parse("build-pipeline"), DownloadServerAccess.Publisher.Name, publisherPassword);
+            await AccountIn(User_Id.Parse("central-csms"),   DownloadServerAccess.CSMS.Name,      csmsPassword);
+
+            using var publisher   = await SignedInAs("build-pipeline", publisherPassword);
+            using var csms        = await SignedInAs("central-csms",   csmsPassword);
+
+            var imageBytes        = Encoding.UTF8.GetBytes("CHARGER-FIRMWARE-IMAGE-4.2.1");
+            var signingChainBytes = Encoding.UTF8.GetBytes("-----BEGIN CERTIFICATE-----\nSIGNING+CA-CHAIN\n-----END CERTIFICATE-----\n");
+            var signatureBytes    = Encoding.UTF8.GetBytes("BASE64-FIRMWARE-SIGNATURE==");
+
+            await Published(publisher, "firmware", "station-4.2.1.bin", imageBytes);
+            await Published(publisher, "firmware", "station-4.2.1.pem", signingChainBytes);
+            await Published(publisher, "firmware", "station-4.2.1.sig", signatureBytes);
+
+            // CSMS reads the signing certificate chain and signature via /content to build SignedUpdateFirmwareRequest.
+            var certResp = await csms.GetAsync("api/v1/downloadServer/files/firmware/station-4.2.1.pem/content");
+            var sigResp  = await csms.GetAsync("api/v1/downloadServer/files/firmware/station-4.2.1.sig/content");
+
+            Assert.Multiple(() => {
+                Assert.That(certResp.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(sigResp.StatusCode,  Is.EqualTo(HttpStatusCode.OK));
+            });
+
+            Assert.That(await certResp.Content.ReadAsByteArrayAsync(), Is.EqualTo(signingChainBytes));
+            Assert.That(await sigResp.Content.ReadAsByteArrayAsync(),  Is.EqualTo(signatureBytes));
+            Assert.That(DownloadServer.Downloads.Count,                Is.Zero, "CSMS /content reads must not pollute station downloads.jsonl");
+
+            // CSMS provisions the charging station's downloader account and inspects its download after the station fetches the image.
+            var stationPassword = await ADownloader(csms, "CS-SIGNED-01");
+
+            using (var station = DownloadClient("CS-SIGNED-01", stationPassword))
+            {
+                var fetched = await Get(station, "firmware/station-4.2.1.bin");
+                Assert.That(fetched.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+                Assert.That(await fetched.Content.ReadAsByteArrayAsync(), Is.EqualTo(imageBytes));
+            }
+
+            var downloadsResp = await csms.GetAsync("api/v1/downloadServer/downloads?downloader=CS-SIGNED-01");
+            Assert.That(downloadsResp.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+            var downloadsJson = JObject.Parse(await downloadsResp.Content.ReadAsStringAsync());
+            Assert.That(downloadsJson["total"]!.Value<Int32>(), Is.EqualTo(1));
+
+            // CSMS cannot publish/delete files or read node logs.
+            var putAttempt              = await csms.PutAsync("api/v1/downloadServer/files/firmware/tamper.bin", new ByteArrayContent([ 9 ]));
+            var (removeStatus, _)       = await Send(csms, HttpMethod.Post, "api/v1/downloadServer/files/firmware/station-4.2.1.bin/remove", new JObject());
+            var logsAttempt             = await csms.GetAsync("api/v1/logs");
+
+            Assert.Multiple(() => {
+                Assert.That(putAttempt.StatusCode,  Is.EqualTo(HttpStatusCode.Forbidden));
+                Assert.That(removeStatus,           Is.EqualTo(HttpStatusCode.Forbidden));
+                Assert.That(logsAttempt.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden));
+            });
+
+        }
+
+        #endregion
+
     }
 
 }

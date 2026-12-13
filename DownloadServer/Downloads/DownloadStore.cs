@@ -77,8 +77,12 @@ namespace cloud.charging.open.DownloadServer
         /// </summary>
         public const Int32   MaxPageSize      = 5_000;
 
-        private readonly Lock                 storeLock  = new ();
-        private readonly List<DownloadEvent>  downloads  = [];
+        private readonly Lock                 storeLock     = new ();
+        private readonly List<DownloadEvent>  downloads     = [];
+        private readonly Dictionary<String, (String Name, Int32 Downloads, DateTimeOffset Last)>
+                                              byDownloader  = new (StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<String, (Int32 Downloads, DateTimeOffset Last)>
+                                              byFile        = new (StringComparer.Ordinal);
         private readonly TimeProvider         timeProvider;
         private readonly Action<String>       warn;
 
@@ -89,6 +93,7 @@ namespace cloud.charging.open.DownloadServer
         private static readonly Encoding UTF8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         private UInt64 lastId;
+        private Int64  totalBytes;
 
         #endregion
 
@@ -125,7 +130,7 @@ namespace cloud.charging.open.DownloadServer
             get
             {
                 lock (storeLock)
-                    return downloads.Sum(download => download.Bytes);
+                    return totalBytes;
             }
         }
 
@@ -202,8 +207,11 @@ namespace cloud.charging.open.DownloadServer
             lock (storeLock)
             {
 
-                downloads.Clear();
-                lastId = 0;
+                downloads.   Clear();
+                byDownloader.Clear();
+                byFile.      Clear();
+                lastId      = 0;
+                totalBytes  = 0;
 
                 if (!File.Exists(RecordFile))
                     return 0;
@@ -240,6 +248,9 @@ namespace cloud.charging.open.DownloadServer
                 downloads.Sort((a, b) => a.Timestamp != b.Timestamp
                                              ? a.Timestamp.CompareTo(b.Timestamp)
                                              : a.Id.CompareTo(b.Id));
+
+                foreach (var download in downloads)
+                    Index(download);
 
                 return downloads.Count;
 
@@ -296,6 +307,7 @@ namespace cloud.charging.open.DownloadServer
                 }
 
                 downloads.Add(download);
+                Index(download);
 
             }
 
@@ -326,32 +338,52 @@ namespace cloud.charging.open.DownloadServer
                                                   out Int32      Total)
         {
 
-            IEnumerable<DownloadEvent> matching = All;
+            var skip  = Math.Max(0, Query.Skip);
+            var take  = Math.Clamp(Query.Take, 0, MaxPageSize);
+            var page  = new List<DownloadEvent>(Math.Min(take, 64));
+            var seen  = 0;
 
-            if (Query.Downloader is { Length: > 0 } downloader)
-                matching = matching.Where(download => String.Equals(download.Downloader, downloader, StringComparison.OrdinalIgnoreCase));
+            lock (storeLock)
+            {
 
-            if (Query.Area is { Length: > 0 } area)
-                matching = matching.Where(download => String.Equals(download.Area,       area,       StringComparison.Ordinal));
+                var count = downloads.Count;
 
-            if (Query.FileName is { Length: > 0 } fileName)
-                matching = matching.Where(download => String.Equals(download.FileName,   fileName,   StringComparison.Ordinal));
+                for (var i = 0; i < count; i++)
+                {
 
-            if (Query.Since is DateTimeOffset since)
-                matching = matching.Where(download => download.Timestamp >= since);
+                    var download = Query.Newest
+                                       ? downloads[count - 1 - i]
+                                       : downloads[i];
 
-            if (Query.Until is DateTimeOffset until)
-                matching = matching.Where(download => download.Timestamp <  until);
+                    if (Query.Downloader is { Length: > 0 } downloader &&
+                        !String.Equals(download.Downloader, downloader, StringComparison.OrdinalIgnoreCase))
+                        continue;
 
-            var list = matching.ToList();
+                    if (Query.Area is { Length: > 0 } area &&
+                        !String.Equals(download.Area, area, StringComparison.Ordinal))
+                        continue;
 
-            Total = list.Count;
+                    if (Query.FileName is { Length: > 0 } fileName &&
+                        !String.Equals(download.FileName, fileName, StringComparison.Ordinal))
+                        continue;
 
-            if (Query.Newest)
-                list.Reverse();
+                    if (Query.Since is DateTimeOffset since && download.Timestamp < since)
+                        continue;
 
-            return [.. list.Skip(Math.Max(0, Query.Skip)).
-                            Take(Math.Clamp(Query.Take, 0, MaxPageSize))];
+                    if (Query.Until is DateTimeOffset until && download.Timestamp >= until)
+                        continue;
+
+                    if (seen >= skip && page.Count < take)
+                        page.Add(download);
+
+                    seen++;
+
+                }
+
+            }
+
+            Total = seen;
+            return page;
 
         }
 
@@ -363,25 +395,52 @@ namespace cloud.charging.open.DownloadServer
         /// Every account that downloaded, with how many times and when last.
         /// </summary>
         public IReadOnlyList<(String Name, Int32 Downloads, DateTimeOffset Last)> Downloaders
-
-            => [.. All.GroupBy (download => download.Downloader, StringComparer.OrdinalIgnoreCase).
-                       Select  (group    => (group.Key, group.Count(), group.Max(download => download.Timestamp))).
-                       OrderBy (one      => one.Key, StringComparer.OrdinalIgnoreCase)];
+        {
+            get
+            {
+                lock (storeLock)
+                    return [.. byDownloader.Values.OrderBy(one => one.Name, StringComparer.OrdinalIgnoreCase)];
+            }
+        }
 
         /// <summary>
         /// Every file that was downloaded, by its path, with how many times and
         /// when last.
         /// </summary>
         public IReadOnlyList<(String Path, Int32 Downloads, DateTimeOffset Last)> Files
-
-            => [.. All.GroupBy (download => download.Path, StringComparer.Ordinal).
-                       Select  (group    => (group.Key, group.Count(), group.Max(download => download.Timestamp))).
-                       OrderBy (one      => one.Key, StringComparer.Ordinal)];
+        {
+            get
+            {
+                lock (storeLock)
+                    return [.. byFile.OrderBy(pair => pair.Key, StringComparer.Ordinal).
+                                      Select (pair => (pair.Key, pair.Value.Downloads, pair.Value.Last))];
+            }
+        }
 
         #endregion
 
 
-        #region (private static) ParseLine(Line)
+        #region (private) Index(Download) / (private static) ParseLine(Line)
+
+        private void Index(DownloadEvent Download)
+        {
+
+            totalBytes += Download.Bytes;
+
+            if (byDownloader.TryGetValue(Download.Downloader, out var downloader))
+                byDownloader[Download.Downloader] = (downloader.Name,
+                                                     downloader.Downloads + 1,
+                                                     Download.Timestamp > downloader.Last ? Download.Timestamp : downloader.Last);
+            else
+                byDownloader[Download.Downloader] = (Download.Downloader, 1, Download.Timestamp);
+
+            if (byFile.TryGetValue(Download.Path, out var file))
+                byFile[Download.Path] = (file.Downloads + 1,
+                                         Download.Timestamp > file.Last ? Download.Timestamp : file.Last);
+            else
+                byFile[Download.Path] = (1, Download.Timestamp);
+
+        }
 
         /// <summary>
         /// One line of the record as JSON - its times as the text they were

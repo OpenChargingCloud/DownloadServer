@@ -25,6 +25,8 @@ using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
 using org.GraphDefined.Vanaheimr.Hermod.Mail;
 
+using cloud.charging.open.protocols.WWCP.Node.SecureShell;
+
 #endregion
 
 namespace cloud.charging.open.DownloadServer
@@ -120,11 +122,11 @@ namespace cloud.charging.open.DownloadServer
 
         #endregion
 
-        #region DownloadersJSON()
+        #region DownloadersJSON() / DownloaderSSHKeysJSON(UserId)
 
         /// <summary>
         /// Every downloader: its name, what it is called, how many downloads it
-        /// made and when last.
+        /// made, when last, and the SSH keys it may sign in with over SFTP.
         /// </summary>
         public JArray DownloadersJSON()
         {
@@ -142,27 +144,49 @@ namespace cloud.charging.open.DownloadServer
                                   new JProperty("name",          user.Name.FirstText()),
                                   new JProperty("disabled",      user.IsDisabled),
                                   new JProperty("downloads",     made.Downloads),
-                                  new JProperty("lastDownload",  made.Downloads > 0 ? made.Last.ToString("o") : null)
+                                  new JProperty("lastDownload",  made.Downloads > 0 ? made.Last.ToString("o") : null),
+                                  new JProperty("sshKeys",       DownloaderSSHKeysJSON(user.Id))
                               );
 
                    }));
 
         }
 
+        /// <summary>
+        /// The SSH public keys of a downloader, in the same shape as the SSH
+        /// server page shows an account's keys.
+        /// </summary>
+        public JArray DownloaderSSHKeysJSON(User_Id UserId)
+
+            => new (ExtAPI.GetSSHKeys(UserId).Select(key => new JObject(
+                        new JProperty("fingerprint",  key.Fingerprint),
+                        new JProperty("algorithm",    key.Key.PublicKey.Algorithm),
+                        new JProperty("comment",      key.Key.PublicKey.Comment),
+                        new JProperty("label",        key.Label),
+                        new JProperty("created",      key.Created.ToString("o")),
+                        new JProperty("createdBy",    key.CreatedBy),
+                        new JProperty("isDisabled",   key.IsDisabled)
+                    )));
+
         #endregion
 
 
-        #region AddDownloader(Id, Name, By)
+        #region AddDownloader(Id, Name, By, SSHKey = null, SSHKeyLabel = null)
 
         /// <summary>
-        /// An account more that may download, with a password made up for it.
+        /// An account more that may download, with a password made up for it
+        /// and, where given, an SSH public key let in at once for SFTP.
         /// </summary>
         /// <param name="Id">The name it signs in with - as a rule the charging station's or the local controller's.</param>
         /// <param name="Name">What it is called, or null for its name.</param>
         /// <param name="By">Who made it, for the log.</param>
+        /// <param name="SSHKey">An optional SSH public key (authorized_keys line or RFC 4716 block) to authorize at once.</param>
+        /// <param name="SSHKeyLabel">What that SSH key is called, or null.</param>
         public async Task<DownloaderChange> AddDownloader(String   Id,
                                                           String?  Name,
-                                                          String   By)
+                                                          String   By,
+                                                          String?  SSHKey       = null,
+                                                          String?  SSHKeyLabel  = null)
         {
 
             if (!User_Id.TryParse(Id.Trim(), out var userId) ||
@@ -177,6 +201,14 @@ namespace cloud.charging.open.DownloadServer
                                             IsDownloader(existing)
                                                 ? $"'{userId}' is a downloader already. A new password is made with 'password'."
                                                 : $"There is an account '{userId}' already, and it is no downloader. Give the downloader another name.");
+
+            IReadOnlyList<String>? keyLines = null;
+
+            if (!String.IsNullOrWhiteSpace(SSHKey))
+            {
+                if (!AuthorizedKeysStore.TryRead(SSHKey, out keyLines, out var keyRefused))
+                    return new DownloaderChange(DownloaderChangeOutcome.Refused, $"The SSH key for '{userId}' was refused: {keyRefused}");
+            }
 
             // The node's, which its first account was made in. Made only where
             // it is not there: "if not exists" answers with nothing - and not
@@ -227,10 +259,30 @@ namespace cloud.charging.open.DownloadServer
                 return new DownloaderChange(DownloaderChangeOutcome.NotSaved,
                                             $"The account '{userId}' was made, but could not be put in the {DownloadServerAccess.Downloader.Name} role: {joined.ErrorDescription?.FirstText()}");
 
+            var addedFingerprints = new List<String>();
+
+            if (keyLines is not null)
+            {
+                foreach (var line in keyLines)
+                {
+                    var added = await ExtAPI.AddSSHKey(user, line, SSHKeyLabel, CreatedBy: By);
+                    if (added.IsAdded && added.SSHKey is not null)
+                    {
+                        addedFingerprints.Add(added.SSHKey.Fingerprint);
+                        Log.Notice($"'{By}' let the downloader '{userId}' in over SSH with the key {added.SSHKey.Fingerprint}.",
+                                   "downloadserver", "downloaders", "ssh", "auth", "security");
+                    }
+                }
+            }
+
             Log.Notice($"'{By}' made the downloader '{userId}'.", "downloadserver", "downloaders", "auth");
 
+            var said = addedFingerprints.Count > 0
+                           ? $"'{userId}' may download from now on, with {String.Join(", ", addedFingerprints)} let in for SFTP."
+                           : $"'{userId}' may download from now on.";
+
             return new DownloaderChange(DownloaderChangeOutcome.Changed,
-                                        $"'{userId}' may download from now on.",
+                                        said,
                                         userId.ToString(),
                                         password);
 
@@ -303,6 +355,155 @@ namespace cloud.charging.open.DownloadServer
             return new DownloaderChange(DownloaderChangeOutcome.Changed,
                                         $"'{user.Id}' may download no more. The record of what it downloaded is kept, and its account too, without the {DownloadServerAccess.Downloader.Name} role.",
                                         user.Id.ToString());
+
+        }
+
+        #endregion
+
+        #region AddDownloaderSSHKey(Id, Key, Label, By) / SwitchDownloaderSSHKey(...) / RemoveDownloaderSSHKey(...)
+
+        /// <summary>
+        /// Let a downloader sign in over SFTP with the given SSH public key
+        /// (an authorized_keys line, several lines, or an RFC 4716 block).
+        /// </summary>
+        public async Task<DownloaderChange> AddDownloaderSSHKey(String   Id,
+                                                                String   Key,
+                                                                String?  Label,
+                                                                String   By)
+        {
+
+            if (!TryGetDownloader(Id, out var user, out var notFound))
+                return notFound;
+
+            if (!AuthorizedKeysStore.TryRead(Key, out var lines, out var why))
+                return new DownloaderChange(DownloaderChangeOutcome.Refused, $"The SSH key was refused: {why}");
+
+            var addedFingerprints = new List<String>();
+            String? already       = null;
+
+            foreach (var line in lines)
+            {
+
+                var added = await ExtAPI.AddSSHKey(user, line, Label, CreatedBy: By);
+
+                switch (added.Outcome)
+                {
+
+                    case AddSSHKeyOutcome.Added:
+                        addedFingerprints.Add(added.SSHKey!.Fingerprint);
+                        Log.Notice($"'{By}' let the downloader '{user.Id}' in over SSH with the key {added.SSHKey.Fingerprint}.",
+                                   "downloadserver", "downloaders", "ssh", "auth", "security");
+                        break;
+
+                    case AddSSHKeyOutcome.AlreadyThere:
+                        already = added.SSHKey!.Fingerprint;
+                        break;
+
+                    default:
+                        return new DownloaderChange(DownloaderChangeOutcome.Refused, $"The SSH key was not let in: {added.Reason}");
+
+                }
+
+            }
+
+            if (addedFingerprints.Count == 0 && already is not null)
+                return new DownloaderChange(DownloaderChangeOutcome.Refused, $"'{user.Id}' has the SSH key {already} already.");
+
+            return new DownloaderChange(DownloaderChangeOutcome.Changed,
+                                        $"'{user.Id}' signs in over SFTP with {String.Join(", ", addedFingerprints)} now.",
+                                        user.Id.ToString());
+
+        }
+
+        /// <summary>
+        /// Switch an SSH public key of a downloader off or on again.
+        /// </summary>
+        public async Task<DownloaderChange> SwitchDownloaderSSHKey(String   Id,
+                                                                   String   Fingerprint,
+                                                                   Boolean  Disabled,
+                                                                   String   By)
+        {
+
+            if (!TryGetDownloader(Id, out var user, out var notFound))
+                return notFound;
+
+            if (!TryResolveDownloaderSSHKey(user.Id, Fingerprint, out var key, out var problem))
+                return problem;
+
+            var switched = Disabled
+                               ? await ExtAPI.DisableSSHKey(user.Id, key.Fingerprint)
+                               : await ExtAPI.EnableSSHKey (user.Id, key.Fingerprint);
+
+            if (switched is null)
+                return new DownloaderChange(DownloaderChangeOutcome.NotFound, $"'{user.Id}' has no SSH key '{key.Fingerprint}' any more.");
+
+            Log.Notice($"'{By}' switched the SSH key {key.Fingerprint} of the downloader '{user.Id}' {(Disabled ? "off" : "on")}.",
+                       "downloadserver", "downloaders", "ssh", "auth", "security");
+
+            return new DownloaderChange(DownloaderChangeOutcome.Changed,
+                                        Disabled
+                                            ? $"The SSH key {key.Fingerprint} of '{user.Id}' is switched off."
+                                            : $"The SSH key {key.Fingerprint} of '{user.Id}' lets it in again.",
+                                        user.Id.ToString());
+
+        }
+
+        /// <summary>
+        /// Take an SSH public key away from a downloader: nobody signs in with
+        /// it from that moment on.
+        /// </summary>
+        public async Task<DownloaderChange> RemoveDownloaderSSHKey(String  Id,
+                                                                   String  Fingerprint,
+                                                                   String  By)
+        {
+
+            if (!TryGetDownloader(Id, out var user, out var notFound))
+                return notFound;
+
+            if (!TryResolveDownloaderSSHKey(user.Id, Fingerprint, out var key, out var problem))
+                return problem;
+
+            if (!await ExtAPI.RemoveSSHKey(user.Id, key.Fingerprint))
+                return new DownloaderChange(DownloaderChangeOutcome.NotFound, $"'{user.Id}' has no SSH key '{key.Fingerprint}' any more.");
+
+            Log.Notice($"'{By}' took the SSH key {key.Fingerprint} from the downloader '{user.Id}': it lets nobody in from now on.",
+                       "downloadserver", "downloaders", "ssh", "auth", "security");
+
+            return new DownloaderChange(DownloaderChangeOutcome.Changed,
+                                        $"The SSH key {key.Fingerprint} lets '{user.Id}' in no more.",
+                                        user.Id.ToString());
+
+        }
+
+        private Boolean TryResolveDownloaderSSHKey(User_Id               UserId,
+                                                   String                Fingerprint,
+                                                   out UserSSHKey        Key,
+                                                   out DownloaderChange  Problem)
+        {
+
+            Key      = null!;
+            Problem  = null!;
+
+            var wanted   = UserSSHKey.FingerprintFromURL(Fingerprint)["SHA256:".Length..];
+            var matching = ExtAPI.GetSSHKeys(UserId).
+                                  Where(candidate => candidate.Fingerprint["SHA256:".Length..].StartsWith(wanted, StringComparison.Ordinal)).
+                                  ToArray();
+
+            if (wanted.Length == 0 || matching.Length == 0)
+            {
+                Problem = new DownloaderChange(DownloaderChangeOutcome.NotFound, $"'{UserId}' has no SSH key '{Fingerprint}'.");
+                return false;
+            }
+
+            if (matching.Length > 1 && !matching.Any(candidate => candidate.Fingerprint == "SHA256:" + wanted))
+            {
+                Problem = new DownloaderChange(DownloaderChangeOutcome.Refused,
+                                               $"'{Fingerprint}' is the beginning of {matching.Length} SSH keys of '{UserId}': {String.Join(", ", matching.Select(candidate => candidate.Fingerprint))}.");
+                return false;
+            }
+
+            Key = matching.FirstOrDefault(candidate => candidate.Fingerprint == "SHA256:" + wanted) ?? matching[0];
+            return true;
 
         }
 

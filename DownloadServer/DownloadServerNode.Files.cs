@@ -105,7 +105,29 @@ namespace cloud.charging.open.DownloadServer
         /// length and its time of writing with it, so that a file written
         /// since is read again.
         /// </summary>
-        private readonly ConcurrentDictionary<String, (Int64 Size, DateTime Written, String SHA256)>  hashes  = new (StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<String, (Int64 Size, DateTime Written, String SHA256)>  hashes     = new (StringComparer.Ordinal);
+
+        /// <summary>
+        /// One lock per file path so concurrent requests for a newly placed
+        /// large file compute its SHA-256 once rather than in parallel.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, Lock>                                           hashLocks  = new (StringComparer.Ordinal);
+
+        /// <summary>
+        /// One semaphore per in-progress multi-part upload so overlapping
+        /// retries serialize cleanly instead of colliding on the hidden file.
+        /// </summary>
+        private readonly ConcurrentDictionary<String, SemaphoreSlim>                                  partLocks  = new (StringComparer.Ordinal);
+
+        #endregion
+
+        #region UnfinishedPublicationAfter
+
+        /// <summary>
+        /// How long an unfinished multi-part publication may sit untouched on
+        /// disk while the server runs before it is swept away.
+        /// </summary>
+        public TimeSpan UnfinishedPublicationAfter { get; set; } = TimeSpan.FromHours(24);
 
         #endregion
 
@@ -244,7 +266,8 @@ namespace cloud.charging.open.DownloadServer
                                                                              String             Name,
                                                                              Stream             Content,
                                                                              String             By,
-                                                                             CancellationToken  CancellationToken = default)
+                                                                             CancellationToken  CancellationToken = default,
+                                                                             Int64?             DeclaredLength    = null)
         {
 
             if (!HasArea(Area))
@@ -252,6 +275,11 @@ namespace cloud.charging.open.DownloadServer
 
             if (!IsFileName(Name))
                 return (null, $"'{Name}' is no name a file offered can have: one part, without '/', '\\' or ':', and not beginning with a dot.");
+
+            SweepStalePublications();
+
+            if (DeclaredLength is Int64 length && length > Settings.MaxFileSize)
+                return (null, $"'{Name}' is larger than the {SizeOf(Settings.MaxFileSize)} this download server takes.");
 
             var directory  = DirectoryOf(Area);
             var hidden     = System.IO.Path.Combine(directory, $"{PublishPrefix}{Guid.NewGuid():N}");
@@ -262,25 +290,34 @@ namespace cloud.charging.open.DownloadServer
             try
             {
 
-                Int64 written = 0;
+                Int64  written = 0;
+                String sha256;
 
-                await using (var file = new FileStream(hidden, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+                using (var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
                 {
 
-                    var buffer = new Byte[81920];
-                    Int32 read;
-
-                    while ((read = await Content.ReadAsync(buffer, CancellationToken)) > 0)
+                    await using (var file = new FileStream(hidden, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
                     {
 
-                        written += read;
+                        var buffer = new Byte[81920];
+                        Int32 read;
 
-                        if (written > Settings.MaxFileSize)
-                            return (null, $"'{Name}' is larger than the {SizeOf(Settings.MaxFileSize)} this download server takes.");
+                        while ((read = await Content.ReadAsync(buffer, CancellationToken)) > 0)
+                        {
 
-                        await file.WriteAsync(buffer.AsMemory(0, read), CancellationToken);
+                            written += read;
+
+                            if (written > Settings.MaxFileSize)
+                                return (null, $"'{Name}' is larger than the {SizeOf(Settings.MaxFileSize)} this download server takes.");
+
+                            hash.AppendData(buffer, 0, read);
+                            await file.WriteAsync(buffer.AsMemory(0, read), CancellationToken);
+
+                        }
 
                     }
+
+                    sha256 = Convert.ToHexStringLower(hash.GetHashAndReset());
 
                 }
 
@@ -288,6 +325,10 @@ namespace cloud.charging.open.DownloadServer
                     return (null, $"'{Name}' is empty: there is nothing to offer.");
 
                 File.Move(hidden, target, overwrite: true);
+
+                var info = new FileInfo(target);
+                if (info.Exists)
+                    hashes[target] = (info.Length, info.LastWriteTimeUtc, sha256);
 
             }
             finally
@@ -330,7 +371,8 @@ namespace cloud.charging.open.DownloadServer
                                                                                                                          Stream             Content,
                                                                                                                          Boolean            Final,
                                                                                                                          String             By,
-                                                                                                                         CancellationToken  CancellationToken = default)
+                                                                                                                         CancellationToken  CancellationToken = default,
+                                                                                                                         Int64?             DeclaredLength    = null)
         {
 
             if (!HasArea(Area))
@@ -339,62 +381,89 @@ namespace cloud.charging.open.DownloadServer
             if (!IsFileName(Name))
                 return (null, 0, $"'{Name}' is no name a file offered can have: one part, without '/', '\\' or ':', and not beginning with a dot.", false);
 
+            if (Offset < 0)
+                return (null, 0, $"'offset' cannot be negative: {Offset}.", false);
+
+            SweepStalePublications();
+
             var directory  = DirectoryOf(Area);
             var hidden     = System.IO.Path.Combine(directory, $"{PublishPrefix}{Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{By}\n{Name}")))[..32]}");
+            var gate       = partLocks.GetOrAdd(hidden, static _ => new SemaphoreSlim(1, 1));
 
-            Directory.CreateDirectory(directory);
+            await gate.WaitAsync(CancellationToken);
 
-            Int64 received;
-
-            await using (var file = new FileStream(hidden, Offset == 0 ? FileMode.Create : FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
+            try
             {
 
-                if (file.Length != Offset)
-                    return (null, file.Length, $"What the parts before brought of '{Name}' ends at byte {file.Length}, and not at {Offset}: go on from {file.Length}, or begin anew at 0.", true);
+                Directory.CreateDirectory(directory);
 
-                file.Seek(0, SeekOrigin.End);
+                Int64 received;
 
-                var buffer = new Byte[81920];
-                Int32 read;
-
-                received = Offset;
-
-                while ((read = await Content.ReadAsync(buffer, CancellationToken)) > 0)
+                await using (var file = new FileStream(hidden, Offset == 0 ? FileMode.Create : FileMode.OpenOrCreate, FileAccess.Write, FileShare.None, 81920, FileOptions.Asynchronous))
                 {
 
-                    received += read;
+                    if (file.Length != Offset)
+                        return (null, file.Length, $"What the parts before brought of '{Name}' ends at byte {file.Length}, and not at {Offset}: go on from {file.Length}, or begin anew at 0.", true);
 
-                    if (received > Settings.MaxFileSize)
+                    if (DeclaredLength is Int64 partLength &&
+                        (partLength > Settings.MaxFileSize || Offset > Settings.MaxFileSize - partLength))
                     {
                         file.SetLength(0);
                         return (null, 0, $"'{Name}' is larger than the {SizeOf(Settings.MaxFileSize)} this download server takes.", false);
                     }
 
-                    await file.WriteAsync(buffer.AsMemory(0, read), CancellationToken);
+                    file.Seek(0, SeekOrigin.End);
+
+                    var buffer = new Byte[81920];
+                    Int32 read;
+
+                    received = Offset;
+
+                    while ((read = await Content.ReadAsync(buffer, CancellationToken)) > 0)
+                    {
+
+                        received += read;
+
+                        if (received > Settings.MaxFileSize)
+                        {
+                            file.SetLength(0);
+                            return (null, 0, $"'{Name}' is larger than the {SizeOf(Settings.MaxFileSize)} this download server takes.", false);
+                        }
+
+                        await file.WriteAsync(buffer.AsMemory(0, read), CancellationToken);
+
+                    }
 
                 }
 
+                if (!Final)
+                    return (null, received, null, false);
+
+                if (received == 0)
+                {
+                    try { File.Delete(hidden); } catch (Exception) { }
+                    return (null, 0, $"'{Name}' is empty: there is nothing to offer.", false);
+                }
+
+                File.Move(hidden, PathOf(Area, Name), overwrite: true);
+
             }
-
-            if (!Final)
-                return (null, received, null, false);
-
-            if (received == 0)
+            finally
             {
-                try { File.Delete(hidden); } catch (Exception) { }
-                return (null, 0, $"'{Name}' is empty: there is nothing to offer.", false);
-            }
+                gate.Release();
 
-            File.Move(hidden, PathOf(Area, Name), overwrite: true);
+                if (Final && !File.Exists(hidden))
+                    partLocks.TryRemove(new KeyValuePair<String, SemaphoreSlim>(hidden, gate));
+            }
 
             if (!TryGetFile(Area, Name, out var published, out _))
-                return (null, received, $"'/{Area}/{Name}' was written, but cannot be read back.", false);
+                return (null, 0, $"'/{Area}/{Name}' was written, but cannot be read back.", false);
 
             Log.Notice($"'{By}' published '{published.Path}' in parts: {SizeOf(published.Size)}, SHA-256 {published.SHA256}.", "downloadserver", "files");
 
             RaisePublished(published, By);
 
-            return (published, received, null, false);
+            return (published, published.Size, null, false);
 
         }
 
@@ -430,7 +499,7 @@ namespace cloud.charging.open.DownloadServer
                 return false;
             }
 
-            hashes.TryRemove(path, out _);
+            ForgetCachedHash(path);
 
             Log.Notice($"'{By}' took '{file.Path}' away.", "downloadserver", "files");
 
@@ -464,7 +533,7 @@ namespace cloud.charging.open.DownloadServer
 
         #endregion
 
-        #region (private) Described(Area, Name, Path)
+        #region (private) Described(Area, Name, Path) / ForgetCachedHash(Path)
 
         /// <summary>
         /// What is known of the file at the given path - its SHA-256 read
@@ -480,7 +549,10 @@ namespace cloud.charging.open.DownloadServer
                 var info     = new FileInfo(Path);
 
                 if (!info.Exists)
+                {
+                    ForgetCachedHash(Path);
                     return null;
+                }
 
                 var size     = info.Length;
                 var written  = info.LastWriteTimeUtc;
@@ -488,11 +560,21 @@ namespace cloud.charging.open.DownloadServer
                 if (!hashes.TryGetValue(Path, out var known) || known.Size != size || known.Written != written)
                 {
 
-                    using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    lock (hashLocks.GetOrAdd(Path, static _ => new Lock()))
+                    {
 
-                    known = (size, written, Convert.ToHexStringLower(SHA256.HashData(stream)));
+                        if (!hashes.TryGetValue(Path, out known) || known.Size != size || known.Written != written)
+                        {
 
-                    hashes[Path] = known;
+                            using var stream = new FileStream(Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+                            known = (size, written, Convert.ToHexStringLower(SHA256.HashData(stream)));
+
+                            hashes[Path] = known;
+
+                        }
+
+                    }
 
                 }
 
@@ -506,16 +588,34 @@ namespace cloud.charging.open.DownloadServer
 
         }
 
+        private void ForgetCachedHash(String Path)
+        {
+            hashes.   TryRemove(Path, out _);
+            hashLocks.TryRemove(Path, out _);
+        }
+
         #endregion
 
-        #region (private) ForgetUnfinishedPublications()
+        #region (private) ForgetUnfinishedPublications() / SweepStalePublications()
 
         /// <summary>
         /// What a publication that never finished left under its hidden name -
         /// the node stopped while it was written - taken away at the start.
         /// </summary>
         private void ForgetUnfinishedPublications()
+            => ForgetUnfinishedPublications(OlderThan: null);
+
+        /// <summary>
+        /// Sweep away hidden files of multi-part publications that were started
+        /// and abandoned longer ago than <see cref="UnfinishedPublicationAfter"/>.
+        /// </summary>
+        public void SweepStalePublications()
+            => ForgetUnfinishedPublications(TimeProvider.GetUtcNow() - UnfinishedPublicationAfter);
+
+        private void ForgetUnfinishedPublications(DateTimeOffset? OlderThan)
         {
+
+            var cutoffUtc = OlderThan?.UtcDateTime;
 
             foreach (var area in Settings.Areas)
             {
@@ -527,14 +627,32 @@ namespace cloud.charging.open.DownloadServer
 
                 foreach (var left in Directory.EnumerateFiles(directory, PublishPrefix + "*"))
                 {
+
                     try
                     {
+
+                        if (cutoffUtc is DateTime cutoff)
+                        {
+                            var info = new FileInfo(left);
+                            if (!info.Exists || info.LastWriteTimeUtc >= cutoff)
+                                continue;
+
+                            if (partLocks.TryGetValue(left, out var active) && active.CurrentCount == 0)
+                                continue;
+                        }
+
                         File.Delete(left);
+
+                        if (cutoffUtc.HasValue)
+                            partLocks.TryRemove(left, out _);
+
                     }
                     catch (Exception problem) when (problem is IOException or UnauthorizedAccessException)
                     {
-                        Log.Warning($"What an unfinished publication left in '{left}' could not be taken away: {problem.Message}", "downloadserver", "files");
+                        if (!cutoffUtc.HasValue)
+                            Log.Warning($"What an unfinished publication left in '{left}' could not be taken away: {problem.Message}", "downloadserver", "files");
                     }
+
                 }
 
             }
